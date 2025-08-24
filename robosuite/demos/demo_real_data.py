@@ -9,8 +9,7 @@ import h5py
 import time
 import argparse
 from robosuite.controllers.composite.composite_controller_factory import refactor_composite_controller_config
-from scipy.spatial.transform import Rotation as R
-
+from robosuite.utils import transform_utils as T
 
 def create_osc_env(robot_name="Panda"):
     """Create environment with OSC_POSE controller."""
@@ -37,18 +36,26 @@ def load_hdf5_data(hdf5_path, demo_idx=0):
         gripper_actions = actions[:, -1]
         return ee_poses, gripper_actions
 
-def pose_to_osc_action(target_pose, gripper_action, current_pos, current_quat):
+def pose_to_osc_action(target_pose, gripper_action, current_pos, current_rot):
     """Convert target pose to OSC relative action."""
-
     target_pos = target_pose[:3]
     target_quat = target_pose[3:]
 
-    pos_diff = target_pos - current_pos
-    current_rot = R.from_quat(current_quat)
-    target_rot = R.from_quat(target_quat)
-    relative_rot = (target_rot * current_rot.inv()).as_euler('xyz')
+    target_rot = T.quat2mat(target_quat)
 
-    return np.concatenate([pos_diff, relative_rot, [gripper_action]])
+    # TODO: remove hardcode
+    max_dpos = np.array([0.08, 0.08, 0.08])
+    max_drot = np.array([0.5, 0.5, 0.5])
+
+    delta_position = target_pos - current_pos
+    delta_position = np.clip(delta_position / max_dpos, -1., 1.)
+
+    delta_rot_mat = target_rot.dot(current_rot.T)
+    delta_rot_quat = T.mat2quat(delta_rot_mat)
+    delta_rotation = T.quat2axisangle(delta_rot_quat)
+    delta_rotation = np.clip(delta_rotation / max_drot, -1., 1.)
+
+    return np.concatenate([delta_position, delta_rotation, [gripper_action]])
 
 def main():
     """Main execution function."""
@@ -74,6 +81,7 @@ def main():
 
     current_pos = env.robots[0]._hand_pos["right"].copy()
     current_quat = env.robots[0]._hand_quat["right"].copy()
+    current_rot = T.quat2mat(current_quat)
 
     print(f"Starting playback of {len(ee_poses)} poses...")
 
@@ -81,7 +89,7 @@ def main():
     for i, (ee_pose, gripper_action) in enumerate(zip(ee_poses, gripper_actions)):
         print(f"Step {i+1}/{len(ee_poses)}: Target pose = {ee_pose[:3]}, Current pos = {current_pos}")
         
-        osc_action = pose_to_osc_action(ee_pose, gripper_action, current_pos, current_quat)
+        osc_action = pose_to_osc_action(ee_pose, gripper_action, current_pos, current_rot)
 
         env.step(osc_action)
         env.render()
@@ -89,6 +97,7 @@ def main():
         # Update current state
         current_pos = env.robots[0]._hand_pos["right"]
         current_quat = env.robots[0]._hand_quat["right"]
+        current_rot = T.quat2mat(current_quat)
 
         time.sleep(0.01)
 

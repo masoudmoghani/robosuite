@@ -9,8 +9,7 @@ import h5py
 import time
 import argparse
 from robosuite.controllers.composite.composite_controller_factory import refactor_composite_controller_config
-from scipy.spatial.transform import Rotation as R
-
+import robosuite.utils.transform_utils as T
 
 def create_osc_env(robot_name="Panda"):
     """Create environment with OSC_POSE controller."""
@@ -49,27 +48,32 @@ def load_hdf5_data(hdf5_path, demo_idx=0):
         # Combine positions and quaternions into poses
         ee_poses = np.concatenate([ee_positions, ee_quaternions], axis=1)
 
-        return ee_poses, gripper_actions
+        return ee_poses, gripper_actions, actions
 
 
-def pose_to_osc_action(target_pose, gripper_action, current_pos, current_quat):
+def pose_to_osc_action(target_pose, gripper_action, current_pos, current_rot):
     """Convert target pose to OSC relative action."""
     target_pos = target_pose[:3]
     target_quat = target_pose[3:]
 
-    # Convert quaternions from wxyz to xyzw format
-    # wxyz -> xyzw: [w, x, y, z] -> [x, y, z, w]
-    target_quat_xyzw = np.roll(target_quat, -1)
+    target_rot = T.quat2mat(T.convert_quat(target_quat, to="xyzw"))
 
-    pos_diff = target_pos - current_pos
-    current_rot = R.from_quat(current_quat)
-    target_rot = R.from_quat(target_quat_xyzw)
-    relative_rot = (target_rot * current_rot.inv()).as_euler('xyz')
+    # TODO: remove hardcode
+    max_dpos = np.array([0.08, 0.08, 0.08])
+    max_drot = np.array([0.5, 0.5, 0.5])
+
+    delta_position = target_pos - current_pos
+    delta_position = np.clip(delta_position / max_dpos, -1., 1.)
+
+    delta_rot_mat = target_rot.dot(current_rot.T)
+    delta_rot_quat = T.mat2quat(delta_rot_mat)
+    delta_rotation = T.quat2axisangle(delta_rot_quat)
+    delta_rotation = np.clip(delta_rotation / max_drot, -1., 1.)
 
     # Flip gripper action
     flipped_gripper = -gripper_action
 
-    return np.concatenate([pos_diff, relative_rot, [flipped_gripper]])
+    return np.concatenate([delta_position, delta_rotation, [flipped_gripper]])
 
 
 def main():
@@ -83,7 +87,7 @@ def main():
 
     # Load data
     try:
-        ee_poses, gripper_actions = load_hdf5_data(args.hdf5_path, args.demo_idx)
+        ee_poses, gripper_actions, actions = load_hdf5_data(args.hdf5_path, args.demo_idx)
         print(f"Loaded {len(ee_poses)} poses from demo {args.demo_idx}")
         print(f"Data shape - poses: {ee_poses.shape}, gripper actions: {gripper_actions.shape}")
     except Exception as e:
@@ -91,25 +95,33 @@ def main():
         return
 
     # Setup environment
+    decimation = 5
+
     env = create_osc_env(args.robot)
     env.reset()
     env.render()
 
     current_pos = env.robots[0]._hand_pos["right"].copy()
     current_quat = env.robots[0]._hand_quat["right"].copy()
+    current_rot = T.quat2mat(current_quat)
 
     # Execute poses
     for i, (ee_pose, gripper_action) in enumerate(zip(ee_poses, gripper_actions)):
+
+        osc_action = pose_to_osc_action(ee_pose, gripper_action, current_pos, current_rot)
         print(f"Step {i+1}/{len(ee_poses)}: Target pose = {ee_pose[:3]}, Current pos = {current_pos}")
 
-        osc_action = pose_to_osc_action(ee_pose, gripper_action, current_pos, current_quat)
-
-        env.step(osc_action)
-        env.render()
+        # Step the environment multiple times to let the action complete
+        for step_count in range(decimation):
+            # env.step(np.concatenate([osc_action[:3], np.zeros(3), [osc_action[-1]]])) # position only
+            env.step(osc_action)
+            if step_count == 0:  # Only render on first step to avoid flickering
+                env.render()
 
         # Update current state
         current_pos = env.robots[0]._hand_pos["right"]
         current_quat = env.robots[0]._hand_quat["right"]
+        current_rot = T.quat2mat(current_quat)
 
         time.sleep(0.01)
 
